@@ -1,0 +1,70 @@
+seed: 42
+weight_dtype: bf16
+stage_init: true
+max_pose_len: 400
+codebook_size: 625
+pose_size: 64
+p_keep: 0.6
+
+modules:
+  text_model: /SLURM/home/slurm_s202281480/.cache/huggingface/hub/models--sentence-transformers--clip-ViT-B-32-multilingual-v1/snapshots/58edf8cada9e398793dca955574a48cbb7f18be2
+  ckpt:
+  embed_dim: 512
+  clip_dim: 512
+  block_size: 401
+  num_layers: 8
+  head_layers: 1
+  n_head: 8
+  drop_out_rate: 0
+  fc_rate: 4
+  codebook_size: 625
+  attn_type: local:128
+  head_type: default
+
+gradient_checkpointing: false
+
+solver:
+  max_train_steps: 50000
+  gradient_accumulation_steps: 1
+  max_grad_norm: 1.0
+  optimizer:
+    use_8bit_adam: false
+    learning_rate: 2.0e-4
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_weight_decay: 1.0e-6
+    adam_epsilon: 1.0e-8
+  lr_scheduler:
+    name: cosine
+    lr_warmup_steps: 200
+
+dataset:
+  frame_size: [272, 224]
+  frame_scale: [1.0, 1.0]
+  roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/videos
+  sk_roots:
+  hamer_roots:
+  pose_roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip_dit/data/isharah1000/vq_tokens/train
+  meta_paths:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/train_meta.json
+  sample_rate: 1
+  num_frames: 1
+  ref_margin: 5
+
+dataloader:
+  batch_size: 32
+  num_workers: 4
+
+resume_from_checkpoint:
+checkpointing_steps: 2000
+valid_steps: 2000
+max_ckpt: 1
+max_model: 1
+
+validation_data:
+  meta_paths:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/dev_meta.json
+  pose_roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip_dit/data/isharah1000/vq_tokens/dev

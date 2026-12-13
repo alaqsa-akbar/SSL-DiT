@@ -1,0 +1,19 @@
+weight_dtype: bf16
+
+modules:
+  text_model: /SLURM/home/slurm_s202281480/.cache/huggingface/hub/models--sentence-transformers--clip-ViT-B-32-multilingual-v1/snapshots/58edf8cada9e398793dca955574a48cbb7f18be2
+  embed_dim: 512
+  clip_dim: 512
+  block_size: 401
+  num_layers: 8
+  head_layers: 1
+  n_head: 8
+  drop_out_rate: 0
+  fc_rate: 4
+  codebook_size: 625
+  head_type: default
+
+eval:
+  max_pose_len: 400
+  pose_size: 64
+  vq_frame_codes: 12

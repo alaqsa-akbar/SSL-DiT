@@ -1,0 +1,111 @@
+seed: 42
+weight_dtype: bf16
+pose_aug_rate: 0.001
+
+modules:
+  wan_dit: /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/models/PAI/Wan2.1-Fun-V1.1-1.3B-Control/diffusion_pytorch_model.safetensors
+  wan_vae: /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/models/DiffSynth-Studio/Wan-Series-Converted-Safetensors/Wan2.1_VAE.safetensors
+  wan_image_encoder: /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/models/DiffSynth-Studio/Wan-Series-Converted-Safetensors/models_clip_open-clip-xlm-roberta-large-vit-huge-14.safetensors
+  wan_empty_context: /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip_dit/checkpoints/wan_empty_context.pt
+  fvd_i3d: /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/metrics/fvd/styleganv/i3d_torchscript.pt
+  condition_encoder:
+  condition_projector:
+  unet_additional_kwargs:
+    use_motion_module: true
+    motion_module_resolutions: [1, 2, 4, 8]
+    unet_use_cross_frame_attention: false
+    unet_use_temporal_attention: false
+    motion_module_type: Vanilla
+    motion_module_kwargs:
+      num_attention_heads: 8
+      num_transformer_block: 1
+      attention_block_types: [Temporal_Self, Temporal_Self]
+      temporal_position_encoding: true
+      temporal_position_encoding_max_len: 32
+      temporal_attention_dim_div: 1
+      zero_initialize: true
+
+grad:
+  dit: true
+  condition_encoder: true
+  condition_projector: true
+
+gradient_checkpointing: true
+gradient_checkpointing_offload: false
+
+condition_projector:
+  in_channels: [320, 320, 640, 1280, 1280]
+  hidden_channels: 64
+  out_channels: 16
+
+solver:
+  max_train_steps: 20000
+  gradient_accumulation_steps: 3
+  max_grad_norm: 1.0
+  optimizer:
+    use_8bit_adam: true
+    learning_rate: 1.0e-05
+    dit_learning_rate: 1.0e-05
+    condition_learning_rate: 5.0e-05
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_weight_decay: 0.01
+    adam_epsilon: 1.0e-08
+  lr_scheduler:
+    name: constant
+    lr_warmup_steps: 500
+
+dataset:
+  frame_size: [272, 224]
+  frame_scale: [1.0, 1.0]
+  frame_ratio: [0.9, 1.0]
+  roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/videos
+  sk_roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/sk_videos
+  hamer_roots:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/hamer_processed_videos
+  meta_paths:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/train_meta.json
+  sample_rate: 2
+  num_frames: 25
+  ref_margin: 5
+  uncond_ratio: 1
+  mask_ratio: 0
+  mask_thershold: 0.85
+  skip_ratio: 0
+  sk_mask_ratio: 0.1
+  hamer_mask_ratio: 0.1
+  both_mask_ratio: 0
+
+dataloader:
+  batch_size: 1
+  num_workers: 8
+  validation_batch_size: 1
+
+wan:
+  num_train_timesteps: 1000
+  text_dim: 4096
+  empty_context_length: 512
+  clip_context_length: 257
+  clip_dim: 1280
+  use_reference_latents: true
+
+resume_from_checkpoint:
+checkpointing_steps: 1000
+valid_steps: 1000
+max_ckpt: 2
+max_model: 2
+
+condition_diagnostics:
+  timestep_fraction: 0.25
+
+validation_data:
+  meta_paths:
+    - /SLURM/home/slurm_s202281480/karsl/DiffSynth-Studio/signvip/data/isharah1000/dev_meta.json
+  num_inference_steps: 20
+  num_frames: 25
+  guidance_scale: 1.0
+  max_eval_samples: 10
+  seed: 42
+  fps: 25

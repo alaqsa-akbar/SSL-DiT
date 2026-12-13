@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+# weights, data and outputs are not part of this repository
+*.pt
+*.pth
+*.bin
+*.ckpt
+*.safetensors
+*.onnx
+*.npz
+*.npy
+*.pkl
+*.mp4
+*.gif
+data/
+workspace/
+outputs/
+logs/
+wandb/
+*.slurm

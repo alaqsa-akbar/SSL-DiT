@@ -1,0 +1,921 @@
+import argparse
+import datetime
+import json
+import logging
+import math
+import os
+import pathlib
+import random
+import shutil
+import sys
+import time
+import warnings
+
+os.environ.setdefault("DIFFSYNTH_ATTENTION_IMPLEMENTATION", "torch")
+if os.environ.get("SIGNVIP_DIT_DISABLE_XFORMERS", "true").lower() == "true":
+    sys.modules["xformers"] = None
+
+import accelerate
+import torch
+import torch.nn as nn
+import torch.nn.functional as func
+from accelerate.logging import get_logger
+from diffusers.optimization import get_scheduler
+from diffsynth.diffusion import FlowMatchScheduler
+from einops import rearrange
+from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
+from models.condition_encoder import ConditionEncoder
+from models.dit_condition_projector import MultiScaleWanConditionProjector
+from signdatasets import SignLangVideoDataset
+from utils import get_num_params, save_video, seed_everything
+
+warnings.filterwarnings("ignore")
+logger = get_logger(__name__, log_level="INFO")
+
+
+class Model(nn.Module):
+    def __init__(
+        self,
+        pipe: WanVideoPipeline,
+        condition_encoder: ConditionEncoder,
+        condition_projector: MultiScaleWanConditionProjector,
+        empty_context: torch.Tensor,
+    ):
+        super().__init__()
+        self.pipe = pipe
+        self.condition_encoder = condition_encoder
+        self.condition_projector = condition_projector
+        self.register_buffer("empty_context", empty_context, persistent=False)
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.pipe.vae.eval()
+        self.pipe.image_encoder.eval()
+        return self
+
+    def forward(
+        self,
+        ref_frame,
+        tgt_frames,
+        tgt_sk_frames,
+        tgt_hamer_frames,
+        use_gradient_checkpointing=True,
+        use_gradient_checkpointing_offload=False,
+    ):
+        bsz, _, num_frames, height, width = tgt_frames.shape
+        if (num_frames - 1) % 4 != 0:
+            raise ValueError(f"WAN requires num_frames = 4n + 1, got {num_frames}.")
+        if height % 16 != 0 or width % 16 != 0:
+            raise ValueError(
+                f"WAN requires height/width divisible by 16, got {height}x{width}."
+            )
+
+        with torch.no_grad():
+            input_latents = encode_wan_latents(self, tgt_frames)
+            reference_latents = encode_wan_latents(self, ref_frame.unsqueeze(2))
+            clip_feature = self.pipe.image_encoder.encode_image([ref_frame]).to(
+                dtype=self.pipe.torch_dtype,
+                device=tgt_frames.device,
+            )
+
+        noise = torch.randn_like(input_latents)
+        timestep_id = torch.randint(
+            0,
+            len(self.pipe.scheduler.timesteps),
+            (1,),
+        )
+        timestep = self.pipe.scheduler.timesteps[timestep_id].to(
+            dtype=self.pipe.torch_dtype,
+            device=tgt_frames.device,
+        )
+        noisy_latents = self.pipe.scheduler.add_noise(
+            input_latents, noise, timestep
+        )
+        target = self.pipe.scheduler.training_target(input_latents, noise, timestep)
+
+        flat_sk = rearrange(tgt_sk_frames, "b c f h w -> (b f) c h w")
+        flat_hamer = rearrange(tgt_hamer_frames, "b c f h w -> (b f) c h w")
+        condition_features = self.condition_encoder(
+            flat_sk,
+            flat_hamer,
+            video_length=num_frames,
+        )
+        condition_features = [
+            rearrange(feature, "(b f) c h w -> b c f h w", f=num_frames)
+            for feature in condition_features
+        ]
+        control_latents = self.condition_projector(
+            condition_features, target_shape=input_latents.shape[2:]
+        )
+        y = build_wan_condition_y(self, control_latents, noisy_latents)
+        context = self.empty_context.expand(bsz, -1, -1)
+
+        pred = self.pipe.model_fn(
+            dit=self.pipe.dit,
+            motion_controller=self.pipe.motion_controller,
+            vace=self.pipe.vace,
+            vap=self.pipe.vap,
+            animate_adapter=self.pipe.animate_adapter,
+            latents=noisy_latents,
+            timestep=timestep,
+            context=context,
+            clip_feature=clip_feature,
+            y=y,
+            reference_latents=reference_latents,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
+        )
+
+        loss = func.mse_loss(pred.float(), target.float(), reduction="mean")
+        weight = self.pipe.scheduler.training_weight(timestep).to(
+            device=loss.device, dtype=loss.dtype
+        )
+        return loss * weight
+
+
+def parse_config():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="configs/stage1/stage_1_dit_isharah1000.yaml",
+    )
+    parser.add_argument(
+        "--report_to",
+        type=str,
+        default="tensorboard",
+        help="The integration to report logs to: tensorboard, wandb, comet_ml, or all.",
+    )
+    parser.add_argument(
+        "--smoke_test",
+        action="store_true",
+        help="Run two optimizer steps with gradient checks, then save and exit.",
+    )
+    args = parser.parse_args()
+
+    cfg = OmegaConf.load(args.config)
+    cfg.exp_name = pathlib.Path(args.config).stem
+    cfg_dict = OmegaConf.to_container(cfg, resolve=True)
+    merged_dict = {**cfg_dict, **vars(args)}
+    cfg = OmegaConf.create(merged_dict)
+    if cfg.smoke_test:
+        cfg.exp_name = f"{cfg.exp_name}_smoke"
+        cfg.solver.max_train_steps = 2
+        cfg.solver.gradient_accumulation_steps = 1
+        cfg.dataloader.num_workers = 0
+        cfg.checkpointing_steps = 0
+        cfg.validation_data.num_inference_steps = 2
+        cfg.validation_data.max_eval_samples = 2
+    return cfg
+
+
+def load_modules(cfg, device, weight_dtype):
+    modules_cfg = cfg.modules
+
+    model_configs = [
+        ModelConfig(path=modules_cfg.wan_dit),
+        ModelConfig(path=modules_cfg.wan_vae),
+        ModelConfig(path=modules_cfg.wan_image_encoder),
+    ]
+    pipe = WanVideoPipeline.from_pretrained(
+        torch_dtype=weight_dtype,
+        device=device,
+        model_configs=model_configs,
+        tokenizer_config=None,
+        audio_processor_config=None,
+        redirect_common_files=False,
+    )
+    if pipe.dit is None:
+        raise RuntimeError(f"Failed to load WAN DiT from {modules_cfg.wan_dit}")
+    if pipe.vae is None:
+        raise RuntimeError(f"Failed to load WAN VAE from {modules_cfg.wan_vae}")
+    if pipe.image_encoder is None:
+        raise RuntimeError(
+            f"Failed to load WAN image encoder from {modules_cfg.wan_image_encoder}"
+        )
+    pipe.scheduler.set_timesteps(cfg.wan.num_train_timesteps, training=True)
+    logger.info(f"Loaded WAN DiT from {modules_cfg.wan_dit}.")
+    logger.info(f"Loaded WAN VAE from {modules_cfg.wan_vae}.")
+    logger.info(f"Loaded WAN image encoder from {modules_cfg.wan_image_encoder}.")
+
+    empty_context = torch.load(
+        modules_cfg.wan_empty_context, map_location="cpu", weights_only=True
+    )
+    expected_context_shape = (
+        1,
+        cfg.wan.empty_context_length,
+        cfg.wan.text_dim,
+    )
+    if tuple(empty_context.shape) != expected_context_shape:
+        raise ValueError(
+            "Unexpected WAN empty context shape: "
+            f"{tuple(empty_context.shape)} != {expected_context_shape}"
+        )
+    empty_context = empty_context.to(device=device, dtype=weight_dtype)
+    logger.info(f"Loaded WAN empty context from {modules_cfg.wan_empty_context}.")
+
+    condition_encoder = ConditionEncoder(
+        conditioning_channels=3,
+        image_finetune=True,
+        num_conds=2,
+    )
+    if modules_cfg.get("condition_encoder", None):
+        raise ValueError(
+            "WAN Stage 1 must initialize the SignVIP condition encoder from scratch; "
+            "modules.condition_encoder must be empty."
+        )
+    condition_encoder.to(device, weight_dtype)
+
+    projector_cfg = cfg.condition_projector
+    condition_projector = MultiScaleWanConditionProjector(
+        in_channels=tuple(projector_cfg.in_channels),
+        hidden_channels=projector_cfg.hidden_channels,
+        out_channels=projector_cfg.out_channels,
+    ).to(device, weight_dtype)
+
+    return pipe, condition_encoder, condition_projector, empty_context
+
+
+def count_params(model: Model):
+    logger.info("***** Parameters Counting *****")
+    modules = {
+        "WAN VAE": model.pipe.vae,
+        "WAN Image Encoder": model.pipe.image_encoder,
+        "WAN DiT": model.pipe.dit,
+        "Condition Encoder": model.condition_encoder,
+        "Condition Projector": model.condition_projector,
+    }
+    for label, module in modules.items():
+        params = list(module.parameters())
+        num_params, num_trainable_params = get_num_params(params)
+        logger.info(f"  {label}: {num_params:.3f} M (trainable: {num_trainable_params:.3f}M)")
+
+
+def build_wan_condition_y(model, control_latents, noisy_latents):
+    dit = model.pipe.dit
+    pad_channels = dit.in_dim - control_latents.shape[1] - noisy_latents.shape[1]
+    if pad_channels < 0:
+        raise ValueError(
+            "WAN condition channels exceed DiT input: "
+            f"dit.in_dim={dit.in_dim}, noisy={noisy_latents.shape[1]}, "
+            f"control={control_latents.shape[1]}"
+        )
+    pad = torch.zeros(
+        (
+            control_latents.shape[0],
+            pad_channels,
+            *control_latents.shape[2:],
+        ),
+        dtype=control_latents.dtype,
+        device=control_latents.device,
+    )
+    return torch.cat([control_latents, pad], dim=1)
+
+
+@torch.no_grad()
+def encode_wan_latents(model, video):
+    return model.pipe.vae.single_encode(video, device=video.device).to(
+        dtype=model.pipe.torch_dtype,
+        device=video.device,
+    )
+
+
+@torch.no_grad()
+def generate_wan_video(model, batch, cfg, device, weight_dtype, seed):
+    ref_frame = batch["ref_frame"].to(device, dtype=weight_dtype)
+    tgt_frames = batch["tgt_frames"].to(device, dtype=weight_dtype)
+    tgt_sk_frames = batch["tgt_sk_frames"].to(device, dtype=weight_dtype)
+    tgt_hamer_frames = batch["tgt_hamer_frames"].to(device, dtype=weight_dtype)
+
+    bsz, _, num_frames, height, width = tgt_frames.shape
+    latent_shape = ((num_frames - 1) // 4 + 1, height // 8, width // 8)
+
+    reference_latents = encode_wan_latents(model, ref_frame.unsqueeze(2))
+    clip_feature = model.pipe.image_encoder.encode_image([ref_frame]).to(
+        dtype=weight_dtype, device=device
+    )
+
+    flat_sk = rearrange(tgt_sk_frames, "b c f h w -> (b f) c h w")
+    flat_hamer = rearrange(tgt_hamer_frames, "b c f h w -> (b f) c h w")
+    condition_features = model.condition_encoder(
+        flat_sk, flat_hamer, video_length=num_frames
+    )
+    condition_features = [
+        rearrange(feature, "(b f) c h w -> b c f h w", f=num_frames)
+        for feature in condition_features
+    ]
+    control_latents = model.condition_projector(
+        condition_features, target_shape=latent_shape
+    )
+
+    generator = torch.Generator(device=device).manual_seed(seed)
+    latents = torch.randn(
+        (bsz, control_latents.shape[1], *latent_shape),
+        generator=generator,
+        device=device,
+        dtype=weight_dtype,
+    )
+    y = build_wan_condition_y(model, control_latents, latents)
+    context = model.empty_context.expand(bsz, -1, -1)
+
+    scheduler = FlowMatchScheduler("Wan")
+    scheduler.set_timesteps(cfg.validation_data.num_inference_steps)
+    for timestep in scheduler.timesteps:
+        timestep = timestep.unsqueeze(0).to(device=device, dtype=weight_dtype)
+        velocity = model.pipe.model_fn(
+            dit=model.pipe.dit,
+            motion_controller=model.pipe.motion_controller,
+            vace=model.pipe.vace,
+            vap=model.pipe.vap,
+            animate_adapter=model.pipe.animate_adapter,
+            latents=latents,
+            timestep=timestep,
+            context=context,
+            clip_feature=clip_feature,
+            y=y,
+            reference_latents=reference_latents,
+            use_gradient_checkpointing=False,
+            use_gradient_checkpointing_offload=False,
+        )
+        latents = scheduler.step(velocity, timestep, latents)
+
+    video = model.pipe.vae.single_decode(latents, device=device)
+    video = (video.float() / 2 + 0.5).clamp(0, 1)
+    if tuple(video.shape[2:]) != (num_frames, height, width):
+        raise RuntimeError(
+            f"Unexpected decoded validation shape: {tuple(video.shape)}"
+        )
+    return video, (tgt_frames.float() / 2 + 0.5).clamp(0, 1)
+
+
+@torch.no_grad()
+def log_valid_ssim(
+    cfg,
+    accelerator,
+    valid_loader,
+    model,
+    device,
+    weight_dtype,
+    global_step,
+    workspace_dir,
+):
+    model.eval()
+    unwrapped_model = accelerator.unwrap_model(model)
+    max_eval_samples = cfg.validation_data.max_eval_samples
+    samples_per_batch = cfg.dataloader.get("validation_batch_size", 1)
+    local_batch_limit = math.ceil(
+        max_eval_samples / (accelerator.num_processes * samples_per_batch)
+    )
+
+    python_rng_state = random.getstate()
+    torch_rng_state = torch.get_rng_state()
+    random.seed(cfg.validation_data.seed + accelerator.process_index)
+    torch.manual_seed(cfg.validation_data.seed + accelerator.process_index)
+
+    generated_videos = []
+    real_videos = []
+    try:
+        for batch_id, batch in enumerate(valid_loader):
+            if batch_id >= local_batch_limit:
+                break
+            generated, real = generate_wan_video(
+                unwrapped_model,
+                batch,
+                cfg,
+                device,
+                weight_dtype,
+                seed=(
+                    cfg.validation_data.seed
+                    + accelerator.process_index * 10_000
+                    + batch_id
+                ),
+            )
+            generated, real = accelerator.gather_for_metrics((generated, real))
+            if accelerator.is_main_process:
+                generated_videos.append(generated.cpu())
+                real_videos.append(real.cpu())
+    finally:
+        random.setstate(python_rng_state)
+        torch.set_rng_state(torch_rng_state)
+
+    ssim_score = float("-inf")
+    if accelerator.is_main_process:
+        if not generated_videos:
+            raise RuntimeError("Validation produced no images for SSIM.")
+        generated_videos = torch.cat(generated_videos, dim=0)[:max_eval_samples]
+        real_videos = torch.cat(real_videos, dim=0)[:max_eval_samples]
+        if generated_videos.shape != real_videos.shape:
+            raise RuntimeError(
+                "Generated/real validation shapes differ: "
+                f"{generated_videos.shape} != {real_videos.shape}"
+            )
+
+        from metrics.calculate_ssim import calculate_ssim
+
+        ssim_score = float(calculate_ssim(
+            real_videos.transpose(1, 2),
+            generated_videos.transpose(1, 2),
+            only_final=True,
+        ))
+        if not math.isfinite(ssim_score):
+            raise RuntimeError(
+                f"Validation produced non-finite SSIM: {ssim_score}"
+            )
+
+        example_video = torch.cat(
+            [real_videos[0:1], generated_videos[0:1]], dim=4
+        )
+        save_video(
+            example_video,
+            os.path.join(workspace_dir, "log", f"validation-{global_step}.mp4"),
+            device,
+            fps=cfg.validation_data.fps,
+        )
+    score_tensor = torch.tensor(
+        [ssim_score if accelerator.is_main_process else 0.0],
+        device=device,
+        dtype=torch.float64,
+    )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.broadcast(score_tensor, src=0)
+    ssim_score = score_tensor.item()
+    accelerator.wait_for_everyone()
+    model.train()
+    return ssim_score
+
+
+def log_ssim_metrics(cfg, accelerator, ssim_score, best_ssim, global_step):
+    if not accelerator.is_main_process:
+        return
+    metrics = {
+        "validation/ssim": ssim_score,
+        "validation/best_ssim": best_ssim,
+    }
+    if cfg.report_to == "wandb":
+        import wandb
+
+        wandb.log(metrics, step=global_step)
+    elif cfg.report_to != "none":
+        accelerator.log(metrics, step=global_step)
+
+
+def save_model(model, model_path, accelerator):
+    if not accelerator.is_main_process:
+        return
+    unwrapped_model = accelerator.unwrap_model(model)
+
+    pathlib.Path(os.path.join(model_path, "condition_projector")).mkdir(
+        parents=True, exist_ok=True
+    )
+    pathlib.Path(os.path.join(model_path, "condition_encoder")).mkdir(
+        parents=True, exist_ok=True
+    )
+
+    torch.save(
+        unwrapped_model.condition_projector.state_dict(),
+        os.path.join(model_path, "condition_projector/model.bin"),
+    )
+
+    torch.save(
+        unwrapped_model.condition_encoder.state_dict(),
+        os.path.join(model_path, "condition_encoder/model.bin"),
+    )
+    logger.info(f"Saved WAN Stage 1 adapters to {model_path}.")
+
+
+def cleanup_old_dirs(workspace_dir, prefix, max_to_keep):
+    if max_to_keep is None:
+        return
+    dirs = [d for d in os.listdir(workspace_dir) if d.startswith(prefix)]
+    dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
+    if len(dirs) < max_to_keep:
+        return
+    num_to_remove = len(dirs) - max_to_keep + 1
+    for dirname in dirs[:num_to_remove]:
+        shutil.rmtree(os.path.join(workspace_dir, dirname))
+
+
+def trainable_weights_save_hook(trainable_param_names):
+    trainable_param_names = set(trainable_param_names)
+
+    def hook(models, weights, output_dir):
+        for index, state_dict in enumerate(weights):
+            weights[index] = {
+                name: value
+                for name, value in state_dict.items()
+                if name in trainable_param_names
+            }
+
+    return hook
+
+
+def main():
+    cfg = parse_config()
+    experiment_index = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    workspace_dir = f"./workspace/{cfg.exp_name}/{experiment_index}"
+    if cfg.resume_from_checkpoint:
+        workspace_dir = cfg.resume_from_checkpoint
+
+    pathlib.Path(workspace_dir).mkdir(parents=True, exist_ok=True)
+    pathlib.Path(workspace_dir + "/log").mkdir(parents=True, exist_ok=True)
+    with open(os.path.join(workspace_dir, "config.yaml"), "w") as f:
+        OmegaConf.save(cfg, f)
+
+    project_config = accelerate.utils.ProjectConfiguration(
+        project_dir=".", logging_dir=workspace_dir + "/log"
+    )
+    accelerator = accelerate.Accelerator(
+        log_with=None if cfg.report_to in ("wandb", "none") else cfg.report_to,
+        project_config=project_config,
+        gradient_accumulation_steps=cfg.solver.gradient_accumulation_steps,
+    )
+    if cfg.report_to == "wandb":
+        if accelerator.is_main_process:
+            import wandb
+
+            wandb.init(
+                project="signvip_dit",
+                name=cfg.exp_name,
+                dir=workspace_dir,
+                config=OmegaConf.to_container(cfg, resolve=True),
+            )
+    elif cfg.report_to != "none":
+        accelerator.init_trackers("signvip_dit")
+
+    device = accelerator.device
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO,
+    )
+    logger.info(accelerator.state, main_process_only=False)
+
+    if cfg.seed is not None:
+        seed_everything(cfg.seed)
+
+    if cfg.weight_dtype == "fp16":
+        weight_dtype = torch.float16
+    elif cfg.weight_dtype == "bf16":
+        weight_dtype = torch.bfloat16
+    elif cfg.weight_dtype == "fp32":
+        weight_dtype = torch.float32
+    else:
+        raise ValueError(f"Unsupported weight dtype: {cfg.weight_dtype}")
+
+    pipe, condition_encoder, condition_projector, empty_context = load_modules(
+        cfg, device, weight_dtype
+    )
+
+    pipe.requires_grad_(False)
+    pipe.dit.requires_grad_(cfg.grad.dit)
+    condition_encoder.requires_grad_(cfg.grad.condition_encoder)
+    condition_projector.requires_grad_(cfg.grad.condition_projector)
+
+    model = Model(pipe, condition_encoder, condition_projector, empty_context).to(device)
+
+    count_params(model)
+
+    if cfg.solver.optimizer.use_8bit_adam:
+        try:
+            import bitsandbytes as bnb
+        except ImportError as exc:
+            raise ImportError("Install bitsandbytes to use 8-bit Adam.") from exc
+        optimizer_cls = bnb.optim.AdamW8bit
+    else:
+        optimizer_cls = torch.optim.AdamW
+
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    trainable_param_names = [
+        name for name, param in model.named_parameters() if param.requires_grad
+    ]
+    logger.info(f"Trainable params keys: {trainable_param_names}")
+
+    accelerator.register_save_state_pre_hook(
+        trainable_weights_save_hook(trainable_param_names)
+    )
+
+    optimizer = optimizer_cls(
+        trainable_params,
+        lr=cfg.solver.optimizer.learning_rate,
+        betas=(cfg.solver.optimizer.adam_beta1, cfg.solver.optimizer.adam_beta2),
+        weight_decay=cfg.solver.optimizer.adam_weight_decay,
+        eps=cfg.solver.optimizer.adam_epsilon,
+    )
+    lr_scheduler = get_scheduler(
+        cfg.solver.lr_scheduler.name,
+        optimizer=optimizer,
+        num_warmup_steps=cfg.solver.lr_scheduler.lr_warmup_steps
+        * cfg.solver.gradient_accumulation_steps
+        * accelerator.num_processes,
+        num_training_steps=cfg.solver.max_train_steps
+        * cfg.solver.gradient_accumulation_steps
+        * accelerator.num_processes,
+    )
+
+    dataset = SignLangVideoDataset(
+        frame_size=cfg.dataset.frame_size,
+        frame_scale=cfg.dataset.frame_scale,
+        frame_ratio=cfg.dataset.frame_ratio,
+        roots=cfg.dataset.roots,
+        sk_roots=cfg.dataset.sk_roots,
+        hamer_roots=cfg.dataset.hamer_roots,
+        meta_paths=cfg.dataset.meta_paths,
+        sample_rate=cfg.dataset.sample_rate,
+        num_frames=cfg.dataset.num_frames,
+        ref_margin=cfg.dataset.ref_margin,
+        uncond_ratio=cfg.dataset.uncond_ratio,
+        mask_ratio=cfg.dataset.mask_ratio,
+        mask_thershold=cfg.dataset.mask_thershold,
+        skip_ratio=cfg.dataset.skip_ratio,
+        sk_mask_ratio=cfg.dataset.sk_mask_ratio,
+        hamer_mask_ratio=cfg.dataset.hamer_mask_ratio,
+        both_mask_ratio=cfg.dataset.both_mask_ratio,
+    )
+    valid_dataset = SignLangVideoDataset(
+        frame_size=cfg.dataset.frame_size,
+        frame_scale=cfg.dataset.frame_scale,
+        frame_ratio=cfg.dataset.frame_ratio,
+        roots=cfg.dataset.roots,
+        sk_roots=cfg.dataset.sk_roots,
+        hamer_roots=cfg.dataset.hamer_roots,
+        meta_paths=cfg.validation_data.meta_paths,
+        sample_rate=1,
+        num_frames=cfg.dataset.num_frames,
+        ref_margin=cfg.dataset.ref_margin,
+        uncond_ratio=cfg.dataset.uncond_ratio,
+        mask_ratio=0,
+        mask_thershold=0,
+        skip_ratio=0,
+        sk_mask_ratio=0,
+        hamer_mask_ratio=0,
+        both_mask_ratio=0,
+        random_sample=False,
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=cfg.dataloader.batch_size,
+        shuffle=True,
+        num_workers=cfg.dataloader.num_workers,
+    )
+    valid_loader = DataLoader(
+        valid_dataset,
+        batch_size=1,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    model, optimizer, dataloader, valid_loader, lr_scheduler = accelerator.prepare(
+        model, optimizer, dataloader, valid_loader, lr_scheduler
+    )
+
+    num_steps_per_epoch = math.ceil(
+        len(dataloader) / cfg.solver.gradient_accumulation_steps
+    )
+    num_epochs = math.ceil(cfg.solver.max_train_steps / num_steps_per_epoch)
+    total_batch_size = (
+        cfg.dataloader.batch_size
+        * accelerator.num_processes
+        * cfg.solver.gradient_accumulation_steps
+    )
+
+    logger.info("***** Running WAN-specific SignVIP Stage 1 training *****")
+    logger.info(f"  Num examples = {len(dataset)}")
+    logger.info(f"  Num Epochs = {num_epochs}")
+    logger.info(f"  Instantaneous batch size per device = {cfg.dataloader.batch_size}")
+    logger.info(f"  Total train batch size = {total_batch_size}")
+    logger.info(f"  Total optimization steps = {cfg.solver.max_train_steps}")
+
+    global_step = 0
+    start_epoch = 0
+    if cfg.resume_from_checkpoint:
+        resume_dir = workspace_dir
+        dirs = [d for d in os.listdir(resume_dir) if d.startswith("checkpoint")]
+        dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
+        path = dirs[-1]
+        accelerator.load_state(os.path.join(resume_dir, path), strict=False)
+        accelerator.print(f"Resuming from checkpoint {path}")
+        global_step = int(path.split("-")[1])
+        start_epoch = global_step // num_steps_per_epoch
+
+    best_record_path = os.path.join(workspace_dir, "best_ssim.json")
+    best_ssim = float("-inf")
+    if os.path.exists(best_record_path):
+        with open(best_record_path, "r") as f:
+            best_record = json.load(f)
+        best_ssim = float(best_record["ssim"])
+        logger.info(
+            f"Loaded best SSIM {best_ssim:.6f} from step {best_record['step']}."
+        )
+
+    if not cfg.smoke_test and global_step == 0:
+        ssim_score = log_valid_ssim(
+            cfg,
+            accelerator,
+            valid_loader,
+            model,
+            device,
+            weight_dtype,
+            global_step,
+            workspace_dir,
+        )
+        if accelerator.is_main_process and ssim_score > best_ssim:
+            best_ssim = ssim_score
+            save_model(model, os.path.join(workspace_dir, "best"), accelerator)
+            with open(best_record_path, "w") as f:
+                json.dump({"ssim": best_ssim, "step": global_step}, f, indent=2)
+            logger.info(
+                f"Saved best model at step {global_step} with SSIM {best_ssim:.6f}."
+            )
+        log_ssim_metrics(cfg, accelerator, ssim_score, best_ssim, global_step)
+        accelerator.wait_for_everyone()
+
+    progress_bar = tqdm(
+        range(global_step, cfg.solver.max_train_steps),
+        disable=not accelerator.is_local_main_process,
+    )
+    progress_bar.set_description(f"Exp: {cfg.exp_name}")
+
+    for epoch in range(start_epoch, num_epochs):
+        train_loss = 0.0
+        t_data_start = time.time()
+        for batch in dataloader:
+            t_data = time.time() - t_data_start
+            model.train()
+            with accelerator.accumulate(model):
+                ref_frame = batch["ref_frame"].to(device, dtype=weight_dtype)
+                tgt_frames = batch["tgt_frames"].to(device, dtype=weight_dtype)
+                tgt_sk_frames = batch["tgt_sk_frames"].to(device, dtype=weight_dtype)
+                tgt_hamer_frames = batch["tgt_hamer_frames"].to(
+                    device, dtype=weight_dtype
+                )
+
+                loss = model(
+                    ref_frame=ref_frame,
+                    tgt_frames=tgt_frames,
+                    tgt_sk_frames=tgt_sk_frames,
+                    tgt_hamer_frames=tgt_hamer_frames,
+                    use_gradient_checkpointing=cfg.gradient_checkpointing,
+                    use_gradient_checkpointing_offload=cfg.get(
+                        "gradient_checkpointing_offload", False
+                    ),
+                )
+                avg_loss = accelerator.gather(
+                    loss.repeat(cfg.dataloader.batch_size)
+                ).mean()
+                train_loss += avg_loss.item() / cfg.solver.gradient_accumulation_steps
+
+                accelerator.backward(loss)
+                if accelerator.sync_gradients:
+                    accelerator.clip_grad_norm_(
+                        trainable_params, cfg.solver.max_grad_norm
+                    )
+                    if cfg.smoke_test and global_step == 1:
+                        grad_groups = {
+                            "condition_encoder": "condition_encoder.",
+                            "projector": "condition_projector.",
+                        }
+                        for label, pattern in grad_groups.items():
+                            grads = [
+                                param.grad.detach().float().norm()
+                                for name, param in model.named_parameters()
+                                if pattern in name and param.grad is not None
+                            ]
+                            if not grads:
+                                raise RuntimeError(
+                                    f"Smoke test found no gradients for {label}."
+                                )
+                            grad_norm = torch.stack(grads).norm()
+                            if not torch.isfinite(grad_norm) or grad_norm <= 0:
+                                raise RuntimeError(
+                                    f"Smoke test found invalid gradient norm for "
+                                    f"{label}: {grad_norm.item()}"
+                                )
+                            logger.info(
+                                f"Smoke test {label} gradient norm: "
+                                f"{grad_norm.item():.6g}"
+                            )
+
+                optimizer.step()
+                lr_scheduler.step()
+                optimizer.zero_grad()
+
+            if accelerator.sync_gradients:
+                progress_bar.update(1)
+                global_step += 1
+                log_dict = {
+                    "train_loss": train_loss,
+                    "learning_rate": lr_scheduler.get_last_lr()[0],
+                }
+                if cfg.report_to == "wandb":
+                    if accelerator.is_main_process:
+                        import wandb
+
+                        will_validate = (
+                            not cfg.smoke_test
+                            and cfg.valid_steps
+                            and global_step % cfg.valid_steps == 0
+                        )
+                        wandb.log(
+                            log_dict,
+                            step=global_step,
+                            commit=not will_validate,
+                        )
+                elif cfg.report_to != "none":
+                    accelerator.log(log_dict, step=global_step)
+                train_loss = 0.0
+
+                if (
+                    not cfg.smoke_test
+                    and cfg.valid_steps
+                    and global_step % cfg.valid_steps == 0
+                ):
+                    ssim_score = log_valid_ssim(
+                        cfg,
+                        accelerator,
+                        valid_loader,
+                        model,
+                        device,
+                        weight_dtype,
+                        global_step,
+                        workspace_dir,
+                    )
+                    if accelerator.is_main_process and ssim_score > best_ssim:
+                        best_ssim = ssim_score
+                        save_model(
+                            model, os.path.join(workspace_dir, "best"), accelerator
+                        )
+                        with open(best_record_path, "w") as f:
+                            json.dump(
+                                {"ssim": best_ssim, "step": global_step},
+                                f,
+                                indent=2,
+                            )
+                        logger.info(
+                            f"Saved best model at step {global_step} with "
+                            f"SSIM {best_ssim:.6f}."
+                        )
+                    log_ssim_metrics(
+                        cfg, accelerator, ssim_score, best_ssim, global_step
+                    )
+                    accelerator.wait_for_everyone()
+
+            logs = {
+                "step_loss": loss.detach().item(),
+                "lr": lr_scheduler.get_last_lr()[0],
+                "td": f"{t_data:.2f}s",
+            }
+            progress_bar.set_postfix(**logs)
+            t_data_start = time.time()
+
+            if global_step >= cfg.solver.max_train_steps:
+                break
+
+            if (
+                global_step > 0
+                and cfg.checkpointing_steps
+                and global_step % cfg.checkpointing_steps == 0
+            ):
+                if accelerator.is_main_process:
+                    cleanup_old_dirs(workspace_dir, "checkpoint", cfg.max_ckpt)
+                    cleanup_old_dirs(workspace_dir, "model", cfg.max_model)
+                ckpt_path = os.path.join(workspace_dir, f"checkpoint-{global_step}")
+                model_path = os.path.join(workspace_dir, f"model-{global_step}")
+                accelerator.save_state(ckpt_path)
+                save_model(model, model_path, accelerator)
+
+        if global_step >= cfg.solver.max_train_steps:
+            break
+
+    ckpt_path = os.path.join(workspace_dir, f"checkpoint-{global_step}")
+    accelerator.save_state(ckpt_path)
+    accelerator.wait_for_everyone()
+    if cfg.smoke_test:
+        accelerator.load_state(ckpt_path, strict=False)
+        logger.info("Smoke test checkpoint reload passed.")
+        smoke_ssim = log_valid_ssim(
+            cfg,
+            accelerator,
+            valid_loader,
+            model,
+            device,
+            weight_dtype,
+            global_step,
+            workspace_dir,
+        )
+        logger.info(f"Smoke test SSIM execution passed: {smoke_ssim:.6f}.")
+    save_model(model, os.path.join(workspace_dir, "final"), accelerator)
+
+    accelerator.wait_for_everyone()
+    if cfg.report_to == "wandb" and accelerator.is_main_process:
+        import wandb
+
+        wandb.finish()
+    accelerator.end_training()
+
+
+if __name__ == "__main__":
+    main()
